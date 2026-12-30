@@ -9,6 +9,7 @@ namespace InvestmentTracker.Server.Services
     {
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<BackupService> _logger;
+        private readonly SemaphoreSlim _creationLock = new(1, 1);
 
         // Путь к папке с бэкапами (на проде это /opt/investment-tracker-pro/app-data/backups)
         private readonly string _backupFolder;
@@ -24,6 +25,19 @@ namespace InvestmentTracker.Server.Services
         }
 
         public async Task<DbBackupDto?> CreateBackupAsync()
+        {
+            await _creationLock.WaitAsync();
+            try
+            {
+                return await CreateBackupCoreAsync();
+            }
+            finally
+            {
+                _creationLock.Release();
+            }
+        }
+
+        private async Task<DbBackupDto?> CreateBackupCoreAsync()
         {
             using var scope = _scopeFactory.CreateScope();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -42,11 +56,11 @@ namespace InvestmentTracker.Server.Services
             // Создаём папку, если её нет
             Directory.CreateDirectory(_backupFolder);
 
-            var fileName = $"backup_{DateTime.UtcNow:yyyyMMddHHmmss}.db";
+            var fileName = $"backup_{DateTime.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid():N}.db";
             var destPath = Path.Combine(_backupFolder, fileName);
 
             // Копируем файл
-            File.Copy(dbPath, destPath, true);
+            File.Copy(dbPath, destPath);
 
             var fileInfo = new FileInfo(destPath);
             var backup = new DbBackup
@@ -58,6 +72,23 @@ namespace InvestmentTracker.Server.Services
 
             context.DbBackups.Add(backup);
             await context.SaveChangesAsync();
+
+            // Ротация выполняется только после успешного создания и регистрации копии.
+            var previousBackupIds = await context.DbBackups
+                .Where(b => b.Id != backup.Id)
+                .Select(b => b.Id)
+                .ToListAsync();
+            foreach (var id in previousBackupIds)
+            {
+                try
+                {
+                    await DeleteBackupAsync(id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to delete previous backup {BackupId}", id);
+                }
+            }
 
             return new DbBackupDto
             {
@@ -90,6 +121,14 @@ namespace InvestmentTracker.Server.Services
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var backup = await context.DbBackups.FindAsync(id);
             if (backup == null) return false;
+
+            // Разрешаем только имена копий, создаваемых сервисом (включая старый формат).
+            if (!System.Text.RegularExpressions.Regex.IsMatch(backup.FileName,
+                @"\Abackup_[0-9]{14}(?:_[0-9a-f]{32})?\.db\z"))
+            {
+                _logger.LogWarning("Refusing to delete backup {BackupId}: invalid file name", id);
+                return false;
+            }
 
             var filePath = Path.Combine(_backupFolder, backup.FileName);
             if (File.Exists(filePath))
